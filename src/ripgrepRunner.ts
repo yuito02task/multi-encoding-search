@@ -47,6 +47,14 @@ interface FileSearchResultInternal extends FileSearchResult {
 }
 
 /**
+ * ファイルパスの包含・除外判定を行うフィルタインターフェース
+ */
+interface PathFilter {
+  shouldInclude(relativePath: string): boolean;
+  isExcluded(relativePath: string): boolean;
+}
+
+/**
  * ripgrep プロセスを実行し、結果をパースするランナークラス
  */
 export class RipgrepRunner {
@@ -75,8 +83,11 @@ export class RipgrepRunner {
 
     this.isCancelledByUser = false;
 
+    // 含める/除外するファイルパターン用のパスフィルタを事前構築
+    const pathFilter = this.createPathFilter(options);
+
     // 「開いているエディターでのみ検索」または「変更されたファイルのみ検索 (ソース管理)」が有効な場合の対象ファイル解決
-    const targetFilePaths = this.resolveTargetFilePaths(options);
+    const targetFilePaths = this.resolveTargetFilePaths(options, workspaceFolders, pathFilter);
     if (targetFilePaths !== null && targetFilePaths.length === 0) {
       onComplete(0, 0, false);
       return;
@@ -90,6 +101,8 @@ export class RipgrepRunner {
 
     // 検索結果を蓄積するマップ (ファイルパス -> FileSearchResultInternal)
     const fileResultMap = new Map<string, FileSearchResultInternal>();
+    // 除外判定済みファイルパスのキャッシュ (同一ファイルに対する重複判定を回避)
+    const excludedFileCache = new Set<string>();
 
     let totalMatchCount = 0;
     let isTruncated = false;
@@ -122,7 +135,7 @@ export class RipgrepRunner {
 
     // 各エンコーディングに対して ripgrep プロセスを起動
     for (const encoding of encodingsToSearch) {
-      const args = this.buildRipgrepArgs(options, workspaceFolders, encoding);
+      const args = this.buildRipgrepArgs(options, workspaceFolders, encoding, targetFilePaths);
 
       try {
         const proc = childProcess.spawn(rgPath, args, {
@@ -151,7 +164,9 @@ export class RipgrepRunner {
                 matchData,
                 workspaceFolders,
                 fileResultMap,
-                encoding
+                encoding,
+                pathFilter,
+                excludedFileCache
               );
 
               if (addedCount > 0) {
@@ -311,9 +326,26 @@ export class RipgrepRunner {
     matchData: RgMatchData,
     workspaceFolders: string[],
     fileResultMap: Map<string, FileSearchResultInternal>,
-    encoding: SupportedEncoding
+    encoding: SupportedEncoding,
+    pathFilter: PathFilter,
+    excludedFileCache: Set<string>
   ): number {
     const filePath = matchData.path.text;
+
+    // 既に除外済みと判定したファイルは即座にスキップ
+    if (excludedFileCache.has(filePath)) {
+      return 0;
+    }
+
+    // 初回出現のファイルに対して除外・包含フィルタの最終チェックを実施 (環境差や直接パス指定時の漏れを防止)
+    if (!fileResultMap.has(filePath)) {
+      const relativePath = this.getRelativePath(filePath, workspaceFolders);
+      if (pathFilter.isExcluded(relativePath)) {
+        excludedFileCache.add(filePath);
+        return 0;
+      }
+    }
+
     const lineNumber = matchData.line_number;
 
     // 行テキストの改行文字を削除
@@ -536,7 +568,8 @@ export class RipgrepRunner {
   private buildRipgrepArgs(
     options: SearchOptions,
     workspaceFolders: string[],
-    encoding: SupportedEncoding
+    encoding: SupportedEncoding,
+    targetFilePaths: string[] | null
   ): string[] {
     const args: string[] = [
       '--json',
@@ -546,6 +579,9 @@ export class RipgrepRunner {
       '--encoding',
       encoding
     ];
+
+    // Windows / macOS ではファイル名の大文字・小文字を区別せず glob マッチさせる
+    const globFlag = process.platform === 'win32' || process.platform === 'darwin' ? '--iglob' : '--glob';
 
     // 複数行検索 (パターンに改行が含まれる場合は ripgrep に --multiline を渡す)
     if (options.pattern.includes('\n') || options.pattern.includes('\r')) {
@@ -572,34 +608,35 @@ export class RipgrepRunner {
       args.push('--word-regexp');
     }
 
-    // 除外設定を使用してファイルを無視 (useIgnoreFiles: デフォルト true。false の場合は無視設定を解除)
+    // 「除外設定を使用してファイルを無視」が無効な場合は .gitignore や隠しファイルの無視設定を解除
     if (options.useIgnoreFiles === false) {
       args.push('--no-ignore', '--hidden');
-    } else {
-      // VS Code 設定 (search.exclude / files.exclude) から渡された除外パターンを適用
-      if (options.defaultExcludePatterns && options.defaultExcludePatterns.length > 0) {
-        for (const rawPattern of options.defaultExcludePatterns) {
-          const globs = this.normalizeGlobPatterns(rawPattern, true);
-          for (const g of globs) {
-            args.push('--glob', g);
-          }
+    }
+
+    // ripgrep は後ろに指定された --glob が優先されるため、必ず「含める」→「設定除外」→「ユーザー除外」の順で渡す
+    // 1. Files to include (glob)
+    if (options.includePattern && options.includePattern.trim()) {
+      const includeGlobs = this.normalizeGlobPatterns(options.includePattern, false);
+      for (const pattern of includeGlobs) {
+        args.push(globFlag, pattern);
+      }
+    }
+
+    // 2. VS Code 設定 (search.exclude / files.exclude) から渡された除外パターン
+    if (options.useIgnoreFiles !== false && options.defaultExcludePatterns && options.defaultExcludePatterns.length > 0) {
+      for (const rawPattern of options.defaultExcludePatterns) {
+        const globs = this.normalizeGlobPatterns(rawPattern, true);
+        for (const g of globs) {
+          args.push(globFlag, g);
         }
       }
     }
 
-    // Files to include (glob)
-    if (options.includePattern && options.includePattern.trim()) {
-      const includeGlobs = this.normalizeGlobPatterns(options.includePattern, false);
-      for (const pattern of includeGlobs) {
-        args.push('--glob', pattern);
-      }
-    }
-
-    // Files to exclude (glob)
+    // 3. Files to exclude (ユーザーが入力した除外パターン: 最優先)
     if (options.excludePattern && options.excludePattern.trim()) {
       const excludeGlobs = this.normalizeGlobPatterns(options.excludePattern, true);
       for (const pattern of excludeGlobs) {
-        args.push('--glob', pattern);
+        args.push(globFlag, pattern);
       }
     }
 
@@ -609,8 +646,7 @@ export class RipgrepRunner {
     // 検索パターン文字列
     args.push(options.pattern);
 
-    // 検索対象のパス (特定ファイル限定モードの場合は対象ファイルパス、通常のときはワークスペースフォルダ)
-    const targetFilePaths = this.resolveTargetFilePaths(options);
+    // 検索対象のパス (特定ファイル限定モードの場合はフィルタ済み対象ファイルパス、通常のときはワークスペースフォルダ)
     if (targetFilePaths !== null && targetFilePaths.length > 0) {
       for (const filePath of targetFilePaths) {
         args.push(filePath);
@@ -626,9 +662,14 @@ export class RipgrepRunner {
 
   /**
    * 「開いているエディターでのみ検索」および「変更されたファイルのみ検索 (ソース管理)」の条件から検索対象ファイル一覧を解決する
+   * ripgrep は直接指定されたファイルパスに対して --glob を適用しないため、ここで包含・除外フィルタも適用する
    * @returns 対象ファイル限定時はファイルパス配列、ワークスペース全体検索時は null
    */
-  private resolveTargetFilePaths(options: SearchOptions): string[] | null {
+  private resolveTargetFilePaths(
+    options: SearchOptions,
+    workspaceFolders: string[],
+    pathFilter: PathFilter
+  ): string[] | null {
     const useOpenEditors = !!options.onlyOpenEditors;
     const useModifiedFiles = !!options.onlyModifiedFiles;
 
@@ -639,23 +680,125 @@ export class RipgrepRunner {
     const openPaths = options.openEditorPaths || [];
     const modifiedPaths = options.modifiedFilePaths || [];
 
+    let candidatePaths: string[];
     if (useOpenEditors && useModifiedFiles) {
       // 両方のボタンが有効な場合は「開いているエディター」かつ「変更されたファイル」の積集合 (AND条件)
       const isWin = process.platform === 'win32';
       const modifiedSet = new Set(
         modifiedPaths.map((p) => (isWin ? path.normalize(p).toLowerCase() : path.normalize(p)))
       );
-      return openPaths.filter((p) => {
+      candidatePaths = openPaths.filter((p) => {
         const norm = isWin ? path.normalize(p).toLowerCase() : path.normalize(p);
         return modifiedSet.has(norm);
       });
+    } else if (useOpenEditors) {
+      candidatePaths = openPaths;
+    } else {
+      candidatePaths = modifiedPaths;
     }
 
-    if (useOpenEditors) {
-      return openPaths;
+    // 含める/除外するファイル条件で対象ファイルを厳密に絞り込む
+    return candidatePaths.filter((filePath) => {
+      const relativePath = this.getRelativePath(filePath, workspaceFolders);
+      return pathFilter.shouldInclude(relativePath);
+    });
+  }
+
+  /**
+   * ブレース展開 ({a,b}) 内のカンマを壊さずにカンマ区切りの glob パターン文字列を分割する
+   */
+  private splitGlobPatterns(input: string): string[] {
+    const result: string[] = [];
+    let current = '';
+    let braceDepth = 0;
+
+    for (let i = 0; i < input.length; i++) {
+      const ch = input[i];
+      if (ch === '{') {
+        braceDepth++;
+        current += ch;
+      } else if (ch === '}') {
+        braceDepth = Math.max(0, braceDepth - 1);
+        current += ch;
+      } else if (ch === ',' && braceDepth === 0) {
+        const trimmed = current.trim();
+        if (trimmed.length > 0) {
+          result.push(trimmed);
+        }
+        current = '';
+      } else {
+        current += ch;
+      }
     }
 
-    return modifiedPaths;
+    const last = current.trim();
+    if (last.length > 0) {
+      result.push(last);
+    }
+
+    return result;
+  }
+
+  /**
+   * 単一のユーザー入力パターンを、ルート直下・サブディレクトリ・ファイル・フォルダに確実に一致する glob 配列へ展開する
+   */
+  private expandSingleGlobPattern(rawInput: string): string[] {
+    let raw = rawInput.replace(/\\/g, '/').trim();
+    if (!raw) {
+      return [];
+    }
+
+    // 先頭の ./ を除去
+    if (raw.startsWith('./')) {
+      raw = raw.substring(2);
+    }
+
+    const patterns: string[] = [];
+    const hasWildcard = /[*?[{]/.test(raw);
+
+    if (!hasWildcard) {
+      const isExplicitDir = raw.endsWith('/');
+      const cleanName = raw.replace(/\/+$/, '');
+      if (!cleanName) {
+        return [];
+      }
+
+      if (isExplicitDir) {
+        // 末尾スラッシュ明示 (例: logs/) -> フォルダ配下を対象
+        const base = cleanName.startsWith('/') ? cleanName.substring(1) : cleanName;
+        if (cleanName.startsWith('/')) {
+          patterns.push(`/${base}/**`);
+        } else {
+          patterns.push(`${base}/**`, `**/${base}/**`);
+        }
+      } else if (cleanName.startsWith('.') && !cleanName.includes('/')) {
+        // 拡張子またはドットファイル/ドットフォルダ (例: .log, .git)
+        // *.log / **/*.log (拡張子) と .log / **/.log / .log/** / **/.log/** (ドット名自体) の両方に対応
+        patterns.push(`*${cleanName}`, `**/*${cleanName}`, cleanName, `**/${cleanName}`, `${cleanName}/**`, `**/${cleanName}/**`);
+      } else if (cleanName.startsWith('/')) {
+        // ルート固定指定 (例: /php_error.log, /build)
+        patterns.push(cleanName, `${cleanName}/**`);
+      } else {
+        // ファイル名またはフォルダ名指定 (例: php_error.log, src, vendor/lib)
+        // ファイル自体とフォルダ配下の両方にマッチさせる
+        patterns.push(cleanName, `**/${cleanName}`, `${cleanName}/**`, `**/${cleanName}/**`);
+      }
+    } else {
+      // ワイルドカードを含むパターン (例: *.log, **/*.ts, src/*.php)
+      if (raw.startsWith('/')) {
+        patterns.push(raw);
+      } else if (raw.startsWith('**/')) {
+        const withoutDoubleStar = raw.substring(3);
+        patterns.push(raw);
+        if (withoutDoubleStar.length > 0) {
+          patterns.push(withoutDoubleStar);
+        }
+      } else {
+        patterns.push(raw, `**/${raw}`);
+      }
+    }
+
+    return Array.from(new Set(patterns));
   }
 
   /**
@@ -664,17 +807,10 @@ export class RipgrepRunner {
    * @param isExclude exclude の場合は否定 glob (!) を付与
    */
   private normalizeGlobPatterns(input: string, isExclude: boolean): string[] {
-    const rawPatterns = input
-      .split(',')
-      .map((item) => item.trim())
-      .filter((item) => item.length > 0);
-
-    const result: string[] = [];
+    const rawPatterns = this.splitGlobPatterns(input);
+    const result = new Set<string>();
 
     for (let raw of rawPatterns) {
-      // バックスラッシュをスラッシュに置換
-      raw = raw.replace(/\\/g, '/');
-
       // 既に否定記号がついている場合は除去して後で統一処理
       let negated = false;
       if (raw.startsWith('!')) {
@@ -682,49 +818,210 @@ export class RipgrepRunner {
         raw = raw.substring(1).trim();
       }
 
-      // 先頭の ./ を除去
-      if (raw.startsWith('./')) {
-        raw = raw.substring(2);
-      }
-
-      let globPattern = raw;
-
-      // ワイルドカード (* や ?) が含まれていない場合
-      if (!raw.includes('*') && !raw.includes('?')) {
-        // 末尾のスラッシュを除去
-        const cleanName = raw.replace(/\/+$/, '');
-        // ファイル拡張子らしきもの (例: .php, .js)
-        if (cleanName.startsWith('.')) {
-          globPattern = `**/*${cleanName}`;
+      const expanded = this.expandSingleGlobPattern(raw);
+      for (const globPattern of expanded) {
+        if (isExclude || negated) {
+          result.add(`!${globPattern}`);
         } else {
-          // フォルダ名指定 (例: src, vendor) -> **/src/**
-          globPattern = `**/${cleanName}/**`;
+          result.add(globPattern);
         }
-      } else {
-        // ワイルドカードが含まれる場合 (例: *.php)
-        if (!raw.startsWith('**/') && !raw.startsWith('/')) {
-          // 例: *.php -> **/*.php, src/*.php -> **/src/*.php
-          globPattern = `**/${raw}`;
-        }
-      }
-
-      // exclude または入力が否定指定だった場合、! を付与
-      if (isExclude || negated) {
-        result.push(`!${globPattern}`);
-      } else {
-        result.push(globPattern);
       }
     }
 
-    return result;
+    return Array.from(result);
+  }
+
+  /**
+   * glob パターン文字列を正規表現へ変換する (Node.js 側での包含・除外判定用)
+   */
+  private globToRegExp(glob: string, caseInsensitive: boolean, matchSubtree: boolean): RegExp | null {
+    try {
+      let normalized = glob.replace(/\\/g, '/').trim();
+      if (!normalized) {
+        return null;
+      }
+
+      // 先頭 / はルート相対固定を意味するため除去
+      if (normalized.startsWith('/')) {
+        normalized = normalized.substring(1);
+      }
+
+      const regexBody = this.convertGlobFragmentToRegex(normalized);
+      const suffix = matchSubtree ? '(?:/.*)?$' : '$';
+      return new RegExp(`^${regexBody}${suffix}`, caseInsensitive ? 'i' : '');
+    } catch {
+      // 不正なパターンでも検索全体がクラッシュしないよう安全に無視
+      return null;
+    }
+  }
+
+  /**
+   * glob 文字列断片を再帰的に正規表現断片へ変換する (ブレース展開・文字クラス・** に対応)
+   */
+  private convertGlobFragmentToRegex(fragment: string): string {
+    let regex = '';
+    let i = 0;
+
+    while (i < fragment.length) {
+      const ch = fragment[i];
+
+      if (ch === '*') {
+        if (fragment[i + 1] === '*') {
+          if (fragment[i + 2] === '/') {
+            // **/ は 0 個以上のディレクトリ階層にマッチ
+            regex += '(?:.*/)?';
+            i += 3;
+          } else {
+            // ** は任意の文字列 (パス区切り含む) にマッチ
+            regex += '.*';
+            i += 2;
+          }
+        } else {
+          // * はパス区切り以外の任意の文字列にマッチ
+          regex += '[^/]*';
+          i += 1;
+        }
+      } else if (ch === '?') {
+        regex += '[^/]';
+        i += 1;
+      } else if (ch === '{') {
+        // ブレース展開 {a,b,c} を (?:a|b|c) へ変換
+        const closeIndex = this.findMatchingBrace(fragment, i);
+        if (closeIndex !== -1) {
+          const inner = fragment.substring(i + 1, closeIndex);
+          const parts = this.splitGlobPatterns(inner);
+          regex += `(?:${parts.map((p) => this.convertGlobFragmentToRegex(p)).join('|')})`;
+          i = closeIndex + 1;
+        } else {
+          regex += '\\{';
+          i += 1;
+        }
+      } else if (ch === '[') {
+        // 文字クラス [abc] / [!abc] を変換
+        const closeBracket = fragment.indexOf(']', i + 1);
+        if (closeBracket !== -1) {
+          let charClass = fragment.substring(i + 1, closeBracket);
+          if (charClass.startsWith('!')) {
+            charClass = '^' + charClass.substring(1);
+          }
+          regex += `[${charClass}]`;
+          i = closeBracket + 1;
+        } else {
+          regex += '\\[';
+          i += 1;
+        }
+      } else if (/[.+^$()|\\]/.test(ch)) {
+        regex += `\\${ch}`;
+        i += 1;
+      } else {
+        regex += ch;
+        i += 1;
+      }
+    }
+
+    return regex;
+  }
+
+  /**
+   * 対応する閉じ波括弧 '}' のインデックスを検索する
+   */
+  private findMatchingBrace(text: string, openIndex: number): number {
+    let depth = 0;
+    for (let i = openIndex; i < text.length; i++) {
+      if (text[i] === '{') {
+        depth++;
+      } else if (text[i] === '}') {
+        depth--;
+        if (depth === 0) {
+          return i;
+        }
+      }
+    }
+    return -1;
+  }
+
+  /**
+   * 検索オプションからファイルパスの包含・除外判定フィルタを生成する
+   */
+  private createPathFilter(options: SearchOptions): PathFilter {
+    const caseInsensitive = process.platform === 'win32' || process.platform === 'darwin';
+    const includeRegexes: RegExp[] = [];
+    const includeNegateRegexes: RegExp[] = [];
+    const excludeRegexes: RegExp[] = [];
+
+    // 1. 含めるファイルパターン
+    if (options.includePattern && options.includePattern.trim()) {
+      const normalizedIncludes = this.normalizeGlobPatterns(options.includePattern, false);
+      for (const pat of normalizedIncludes) {
+        if (pat.startsWith('!')) {
+          const re = this.globToRegExp(pat.substring(1), caseInsensitive, true);
+          if (re) includeNegateRegexes.push(re);
+        } else {
+          const re = this.globToRegExp(pat, caseInsensitive, false);
+          if (re) includeRegexes.push(re);
+        }
+      }
+    }
+
+    // 2. VS Code 設定由来の既定除外パターン (useIgnoreFiles 有効時のみ)
+    if (options.useIgnoreFiles !== false && options.defaultExcludePatterns && options.defaultExcludePatterns.length > 0) {
+      for (const rawPattern of options.defaultExcludePatterns) {
+        const normalized = this.normalizeGlobPatterns(rawPattern, true);
+        for (const pat of normalized) {
+          const clean = pat.startsWith('!') ? pat.substring(1) : pat;
+          const re = this.globToRegExp(clean, caseInsensitive, true);
+          if (re) excludeRegexes.push(re);
+        }
+      }
+    }
+
+    // 3. ユーザーが「除外するファイル」に入力したパターン
+    if (options.excludePattern && options.excludePattern.trim()) {
+      const normalizedExcludes = this.normalizeGlobPatterns(options.excludePattern, true);
+      for (const pat of normalizedExcludes) {
+        const clean = pat.startsWith('!') ? pat.substring(1) : pat;
+        const re = this.globToRegExp(clean, caseInsensitive, true);
+        if (re) excludeRegexes.push(re);
+      }
+    }
+
+    const normalizeRelPath = (relPath: string): string => relPath.replace(/\\/g, '/').replace(/^\/+/, '');
+
+    const isExcluded = (relativePath: string): boolean => {
+      const target = normalizeRelPath(relativePath);
+      if (excludeRegexes.some((re) => re.test(target))) {
+        return true;
+      }
+      if (includeNegateRegexes.some((re) => re.test(target))) {
+        return true;
+      }
+      return false;
+    };
+
+    const shouldInclude = (relativePath: string): boolean => {
+      const target = normalizeRelPath(relativePath);
+      if (isExcluded(target)) {
+        return false;
+      }
+      if (includeRegexes.length > 0) {
+        return includeRegexes.some((re) => re.test(target));
+      }
+      return true;
+    };
+
+    return { shouldInclude, isExcluded };
   }
 
   /**
    * ワークスペースルートに対する相対パスを算出する
    */
   private getRelativePath(filePath: string, workspaceFolders: string[]): string {
+    const isWin = process.platform === 'win32';
+    const normFile = isWin ? path.normalize(filePath).toLowerCase() : path.normalize(filePath);
     for (const folder of workspaceFolders) {
-      if (filePath.startsWith(folder)) {
+      const normFolder = isWin ? path.normalize(folder).toLowerCase() : path.normalize(folder);
+      const folderWithSep = normFolder.endsWith(path.sep) ? normFolder : normFolder + path.sep;
+      if (normFile.startsWith(folderWithSep) || normFile === normFolder) {
         const rel = path.relative(folder, filePath);
         return rel.replace(/\\/g, '/');
       }
